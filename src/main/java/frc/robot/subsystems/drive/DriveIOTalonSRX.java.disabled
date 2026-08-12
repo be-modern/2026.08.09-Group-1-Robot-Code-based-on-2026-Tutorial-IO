@@ -1,0 +1,188 @@
+// Copyright (c) FIRST and other WPILib contributors.
+// Open Source Software; you can modify and/or share it under the terms of
+// the WPILib BSD license file in the root directory of this project.
+
+package frc.robot.subsystems.drive;
+
+import static edu.wpi.first.units.Units.Meters;
+
+import com.ctre.phoenix.motorcontrol.ControlMode;
+import com.ctre.phoenix.motorcontrol.FeedbackDevice;
+import com.ctre.phoenix.motorcontrol.NeutralMode;
+import com.ctre.phoenix.motorcontrol.SupplyCurrentLimitConfiguration;
+import com.ctre.phoenix.motorcontrol.can.WPI_TalonSRX;
+import frc.robot.Constants.CANId;
+import frc.robot.Constants.DriveConstants;
+
+/**
+ * Talon SRX drivetrain for CIM motors.
+ *
+ * <p>Position and velocity are read from the leader Talon SRX's quadrature encoder, converted from
+ * encoder pulses to wheel rotations using the gear ratio and encoder pulses per rotation, then to
+ * meters and meters per second.
+ *
+ * <p>Closed‑loop velocity uses {@link ControlMode#Velocity}, which expects velocity in encoder
+ * pulses per 100ms.
+ */
+public class DriveIOTalonSRX implements DriveIO {
+  private static final double WHEEL_CIRCUM_METERS = DriveConstants.WHEEL_CIRCUMFERENCE.in(Meters);
+
+  // Encoder edges per motor revolution – adjust to match your actual encoder!
+  // CTRE Magnetic Encoder (typical) = 4096 edges/rev; E4T 1024 CPR = 4096 edges/rev.
+  // Common value for a 2048 CPR encoder is 8192 edges/rev. Set this correctly.
+  private static final double ENCODER_EDGES_PER_REV = 4096.0;
+
+  private final WPI_TalonSRX leftLeader = new WPI_TalonSRX(CANId.DRIVE_LEFT_LEADER);
+  private final WPI_TalonSRX leftFollower = new WPI_TalonSRX(CANId.DRIVE_LEFT_FOLLOWER);
+  private final WPI_TalonSRX rightLeader = new WPI_TalonSRX(CANId.DRIVE_RIGHT_LEADER);
+  private final WPI_TalonSRX rightFollower = new WPI_TalonSRX(CANId.DRIVE_RIGHT_FOLLOWER);
+
+  public DriveIOTalonSRX() {
+    // Step 1: apply common configuration to all motors
+    configureMotor(leftLeader, false);
+    configureMotor(leftFollower, false);
+    configureMotor(rightLeader, true);
+    configureMotor(rightFollower, true);
+
+    // Step 2: set up follower relationships
+    leftFollower.follow(leftLeader);
+    rightFollower.follow(rightLeader);
+  }
+
+  /**
+   * Applies factory default, neutral mode, inversion, current limits, voltage compensation,
+   * encoder settings, and PIDF gains to a single Talon SRX.
+   *
+   * @param motor the Talon SRX to configure
+   * @param inverted true if the motor output should be inverted (positive = forward for this side)
+   */
+  private void configureMotor(WPI_TalonSRX motor, boolean inverted) {
+    motor.configFactoryDefault();
+
+    // Brake / Coast mode
+    motor.setNeutralMode(NeutralMode.Brake);
+
+    // Motor inversion
+    motor.setInverted(inverted);
+
+    // Supply current limit (Talon SRX does not have stator current limiting)
+    motor.configSupplyCurrentLimit(
+        new SupplyCurrentLimitConfiguration(
+            true,
+            DriveConstants.CURRENT_LIMIT_AMPS,
+            DriveConstants.CURRENT_LIMIT_AMPS,
+            0.1));
+
+    // Enable voltage compensation so ControlMode.Voltage stays steady regardless of battery sag
+    motor.enableVoltageCompensation(true);
+    motor.configVoltageCompSaturation(12.0); // or your preferred max voltage
+
+    // Quadrature encoder
+    motor.configSelectedFeedbackSensor(FeedbackDevice.QuadEncoder);
+    // Sensor phase: set true if the encoder counts positive when you expect positive velocity.
+    // You MUST tune this on your real robot – wrong value causes runaway.
+    motor.setSensorPhase(false);
+
+    // Velocity PIDF gains (slot 0)
+    // --- Important ---
+    // ControlMode.Velocity uses feedforward F = (1023 * duty-cycle) / sensor-velocity-in-pulses-per-100ms.
+    // SysId gives kV in V/(m/s). Here we directly set F = DriveConstants.kV for simplicity,
+    // but you MUST ensure that DriveConstants.kV has been converted to the correct F-unit.
+    // If your kV = 2.5 V/(m/s) and your sensor max speed (no load) is ~X pulses/100ms,
+    // then F ≈ (kV / 12.0) * 1023 / (X / desired_mps).  Pre‑compute this value.
+    motor.config_kP(0, DriveConstants.kP);
+    motor.config_kI(0, DriveConstants.kI);
+    motor.config_kD(0, DriveConstants.kD);
+    motor.config_kF(0, DriveConstants.kV);
+  }
+
+  @Override
+  public void updateInputs(DriveIOInputs inputs) {
+    // --- Left side ---
+    double leftPosPulses = leftLeader.getSelectedSensorPosition();
+    // Convert pulses -> motor revolutions -> wheel revolutions -> meters
+    double leftMotorRevs = leftPosPulses / ENCODER_EDGES_PER_REV;
+    double leftWheelRevs = leftMotorRevs / DriveConstants.GEAR_RATIO;
+    inputs.leftPositionMeters = leftWheelRevs * WHEEL_CIRCUM_METERS;
+
+    // Velocity is in pulses per 100ms, convert to meters per second
+    double leftVelPulsesPer100ms = leftLeader.getSelectedSensorVelocity();
+    double leftMotorRps = leftVelPulsesPer100ms * 10.0 / ENCODER_EDGES_PER_REV;
+    double leftWheelRps = leftMotorRps / DriveConstants.GEAR_RATIO;
+    inputs.leftVelocityMetersPerSec = leftWheelRps * WHEEL_CIRCUM_METERS;
+
+    inputs.leftAppliedVolts = leftLeader.getMotorOutputVoltage();
+    // Talon SRX only provides supply current, not stator current
+    inputs.leftCurrentAmps = leftLeader.getSupplyCurrent();
+
+    // --- Right side ---
+    double rightPosPulses = rightLeader.getSelectedSensorPosition();
+    double rightMotorRevs = rightPosPulses / ENCODER_EDGES_PER_REV;
+    double rightWheelRevs = rightMotorRevs / DriveConstants.GEAR_RATIO;
+    inputs.rightPositionMeters = rightWheelRevs * WHEEL_CIRCUM_METERS;
+
+    double rightVelPulsesPer100ms = rightLeader.getSelectedSensorVelocity();
+    double rightMotorRps = rightVelPulsesPer100ms * 10.0 / ENCODER_EDGES_PER_REV;
+    double rightWheelRps = rightMotorRps / DriveConstants.GEAR_RATIO;
+    inputs.rightVelocityMetersPerSec = rightWheelRps * WHEEL_CIRCUM_METERS;
+
+    inputs.rightAppliedVolts = rightLeader.getMotorOutputVoltage();
+    inputs.rightCurrentAmps = rightLeader.getSupplyCurrent();
+  }
+
+  @Override
+  public void setVelocity(double leftMetersPerSec, double rightMetersPerSec) {
+    // Convert desired wheel speed (m/s) -> wheel rps -> motor rps -> pulses per 100ms
+    double leftWheelRps = leftMetersPerSec / WHEEL_CIRCUM_METERS;
+    double leftMotorRps = leftWheelRps * DriveConstants.GEAR_RATIO;
+    double leftPulsesPer100ms = leftMotorRps * ENCODER_EDGES_PER_REV / 10.0;
+
+    double rightWheelRps = rightMetersPerSec / WHEEL_CIRCUM_METERS;
+    double rightMotorRps = rightWheelRps * DriveConstants.GEAR_RATIO;
+    double rightPulsesPer100ms = rightMotorRps * ENCODER_EDGES_PER_REV / 10.0;
+
+    // Only command leaders – followers will mirror automatically
+    leftLeader.set(ControlMode.Velocity, leftPulsesPer100ms);
+    rightLeader.set(ControlMode.Velocity, rightPulsesPer100ms);
+  }
+
+  @Override
+  public void setVoltage(double leftVolts, double rightVolts) {
+    leftLeader.set(ControlMode.Voltage, leftVolts);
+    rightLeader.set(ControlMode.Voltage, rightVolts);
+  }
+
+  @Override
+  public void setGains(double kP, double kI, double kD, double kS, double kV, double kA) {
+    // Talon SRX only supports PIDF – kS and kA are ignored
+    leftLeader.config_kP(0, kP);
+    leftLeader.config_kI(0, kI);
+    leftLeader.config_kD(0, kD);
+    leftLeader.config_kF(0, kV);
+    // No need to update followers if they are in follower mode; their gains are irrelevant.
+    // But if you ever change from follower to independent control, apply to both sides:
+    rightLeader.config_kP(0, kP);
+    rightLeader.config_kI(0, kI);
+    rightLeader.config_kD(0, kD);
+    rightLeader.config_kF(0, kV);
+  }
+
+  @Override
+  public void setBrakeMode(boolean brake) {
+    NeutralMode mode = brake ? NeutralMode.Brake : NeutralMode.Coast;
+    leftLeader.setNeutralMode(mode);
+    leftFollower.setNeutralMode(mode);
+    rightLeader.setNeutralMode(mode);
+    rightFollower.setNeutralMode(mode);
+  }
+
+  @Override
+  public void stop() {
+    leftLeader.stopMotor();
+    rightLeader.stopMotor();
+    // Followers will also stop because the leader output is neutral,
+    // but it’s safe to explicitly stop them as well.
+    leftFollower.stopMotor();
+    rightFollower.stopMotor();
+  }
+}
